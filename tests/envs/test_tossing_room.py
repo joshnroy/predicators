@@ -1,19 +1,20 @@
 """Test cases for the Tossing Room environment."""
 
+import matplotlib.pyplot as plt
 import numpy as np
-import pytest
 
 from predicators import utils
 from predicators.envs.tossing_room import TossingRoomEnv
 from predicators.ground_truth_models import get_gt_nsrts, get_gt_options
 from predicators.settings import CFG
+from predicators.structs import Action
 
 
 def _make_env(**extra_flags):
     flags = {
         "env": "tossing_room",
-        "num_train_tasks": 5,
-        "num_test_tasks": 5,
+        "num_train_tasks": 4,
+        "num_test_tasks": 4,
         "tossing_room_num_rooms": 11,
     }
     flags.update(extra_flags)
@@ -39,14 +40,13 @@ def test_tossing_room_structure():
         "RobotInRoom", "TrashInRoom", "RecyclingInRoom", "ButtonInRoom",
         "TrashBucketInRoom", "RecyclingBucketInRoom", "HoldingTrash",
         "HoldingRecycling", "TrashBucketFull", "TrashBucketEmpty",
-        "RecyclingBucketFull", "RecyclingBucketEmpty", "Adjacent",
-        "NearTrashBucket", "NearRecyclingBucket"
+        "RecyclingBucketFull", "RecyclingBucketEmpty", "Adjacent"
     }
     assert env.goal_predicates == {
         p
         for p in env.predicates
-        if p.name in ("TrashInRoom", "RecyclingInRoom", "TrashBucketEmpty",
-                      "RecyclingBucketEmpty")
+        if p.name in ("RobotInRoom", "TrashBucketFull", "RecyclingBucketFull",
+                      "TrashBucketEmpty", "RecyclingBucketEmpty")
     }
 
     options = get_gt_options(env.get_name())
@@ -77,24 +77,32 @@ def test_tossing_room_one_way_ledge():
 
 
 def test_tossing_room_tasks():
-    """Tasks should be well-formed and have the expected feature counts."""
+    """Tasks should be well-formed: one of each task type, every goal
+    requiring a return to room 0."""
     env = _make_env()
+    RobotInRoom, = [p for p in env.predicates if p.name == "RobotInRoom"]
     for env_task in env.get_train_tasks() + env.get_test_tasks():
         task = env_task.task
         for obj in task.init:
             assert len(obj.type.feature_names) == len(task.init[obj])
-        assert task.goal
-    assert len(env.get_train_tasks()) == 5
-    assert len(env.get_test_tasks()) == 5
-    env.reset("test", 0)
-    with pytest.raises(NotImplementedError):
-        env.render(caption="Test")
+        assert any(a.predicate == RobotInRoom for a in task.goal)
+    # One of each task type, deterministic.
+    goal_preds_per_task = [
+        tuple(sorted(a.predicate.name for a in t.task.goal))
+        for t in env.get_test_tasks()
+    ]
+    assert goal_preds_per_task == [
+        ("RobotInRoom", "TrashBucketFull"),
+        ("RecyclingBucketFull", "RobotInRoom"),
+        ("RobotInRoom", "TrashBucketEmpty"),
+        ("RecyclingBucketEmpty", "RobotInRoom"),
+    ]
 
 
 def test_tossing_room_throw_trash_rollout():
-    """End-to-end NSRT rollout: walk to the pile, pick up trash, walk to the
-    throw spot, calibrate force via repeated sampling, throw it into the
-    trash bucket, then press the button to empty it."""
+    """End-to-end NSRT rollout: pick up trash in room 0, walk to the trash
+    bucket's room, throw with retries (a miss drops the trash on the floor,
+    requiring a re-pickup), then walk back to room 0."""
     env = _make_env()
     options = get_gt_options(env.get_name())
     nsrts = get_gt_nsrts(env.get_name(), env.predicates, options)
@@ -109,6 +117,9 @@ def test_tossing_room_throw_trash_rollout():
     trash_type, = [t for t in env.types if t.name == "trash"]
     button_type, = [t for t in env.types if t.name == "button"]
     trash_bucket_type, = [t for t in env.types if t.name == "trash_bucket"]
+    recycling_bucket_type, = [
+        t for t in env.types if t.name == "recycling_bucket"
+    ]
 
     task = env.get_train_tasks()[0].task
     state = task.init.copy()
@@ -118,45 +129,50 @@ def test_tossing_room_throw_trash_rollout():
     trash, = state.get_objects(trash_type)
     button, = state.get_objects(button_type)
     trash_bucket, = state.get_objects(trash_bucket_type)
+    recycling_bucket, = state.get_objects(recycling_bucket_type)
     rooms = sorted(state.get_objects(room_type),
                    key=lambda o: int(o.name[len("room"):]))
+    bucket_room_idx = CFG.tossing_room_trash_bucket_room
+    bucket_room = rooms[bucket_room_idx]
 
-    def run(ground_nsrt, state, num_tries=1):
-        for _ in range(num_tries):
-            assert all(a.holds(state) for a in ground_nsrt.preconditions)
-            option = ground_nsrt.sample_option(state, set(), rng)
-            assert option.initiable(state)
-            action = option.policy(state)
-            state = env.simulate(state, action)
-            assert option.terminal(state)
-            if all(a.holds(state) for a in ground_nsrt.add_effects):
-                break
+    def run(ground_nsrt, state):
+        assert all(a.holds(state) for a in ground_nsrt.preconditions)
+        option = ground_nsrt.sample_option(state, set(), rng)
+        assert option.initiable(state)
+        action = option.policy(state)
+        state = env.simulate(state, action)
+        assert option.terminal(state)
         return state
 
-    # Robot starts in room 0, same as the trash pile.
+    # Pick up the trash in room 0.
     state = run(PickupTrash.ground([robot, rooms[0], trash]), state)
     assert state.get(trash, "held") == 1.0
 
-    # Throwing has a short range (tossing_room_throw_force_scale), so the
-    # robot must walk closer to the bucket before it's within range.
-    for cur, nxt in zip(rooms[0:4], rooms[1:5]):
+    # Walk to the trash bucket's room. Throwing is within-room only, so
+    # the robot must be in the same room as the bucket.
+    for cur, nxt in zip(rooms[0:bucket_room_idx],
+                        rooms[1:bucket_room_idx + 1]):
         state = run(MoveRobot.ground([robot, cur, nxt]), state)
 
-    # Throw the trash: repeatedly re-sample the force until it lands.
-    bucket_room = rooms[CFG.tossing_room_trash_bucket_room]
-    ground_throw = ThrowTrash.ground(
-        [robot, rooms[4], trash, trash_bucket, bucket_room])
-    state = run(ground_throw, state, num_tries=200)
-    assert state.get(trash, "held") == 0.0
+    # Throw until it lands. A miss drops the trash on the floor of this
+    # room (it is no longer held), so each retry requires a re-pickup.
+    for _ in range(200):
+        state = run(ThrowTrash.ground([robot, bucket_room, trash,
+                                       trash_bucket]), state)
+        if state.get(trash_bucket, "full") == 1.0:
+            break
+        # Miss: trash dropped on the floor of this room; pick it back up.
+        assert state.get(trash, "held") == 0.0
+        assert abs(state.get(trash, "x") - (bucket_room_idx + 0.5)) < 1e-3
+        state = run(PickupTrash.ground([robot, bucket_room, trash]), state)
     assert state.get(trash_bucket, "full") == 1.0
+    # Trash in the bucket cannot be picked back up.
+    assert state.get(trash, "x") < 0
 
-    # Walk back to the button (room 3, robot is currently in room 4) and
-    # press it to empty the bucket.
-    state = run(MoveRobot.ground([robot, rooms[4], rooms[3]]), state)
-    recycling_bucket_type, = [
-        t for t in env.types if t.name == "recycling_bucket"
-    ]
-    recycling_bucket, = state.get_objects(recycling_bucket_type)
+    # Walk back to the button (room 3) and press it to empty the bucket.
+    for cur, nxt in zip(rooms[bucket_room_idx:3:-1],
+                        rooms[bucket_room_idx - 1:2:-1]):
+        state = run(MoveRobot.ground([robot, cur, nxt]), state)
     state = run(
         Press.ground(
             [robot, rooms[3], button, trash_bucket, recycling_bucket]),
@@ -164,13 +180,53 @@ def test_tossing_room_throw_trash_rollout():
     assert state.get(trash_bucket, "full") == 0.0
 
 
-def test_tossing_room_ledge_blocks_planning():
-    """MoveRobot's precondition requires Adjacent(current, target), which is
-    false for room8 -> room7, so no plan can cross the ledge backward."""
+def test_tossing_room_throw_wrong_room_noop():
+    """Throwing from a room that does not contain the bucket does
+    nothing (the item stays in hand)."""
     env = _make_env()
-    room_type, = [t for t in env.types if t.name == "room"]
+    options = get_gt_options(env.get_name())
+    robot_type, = [t for t in env.types if t.name == "robot"]
+    trash_type, = [t for t in env.types if t.name == "trash"]
+    trash_bucket_type, = [t for t in env.types if t.name == "trash_bucket"]
+
     task = env.get_train_tasks()[0].task
-    rooms = sorted(task.init.get_objects(room_type),
-                   key=lambda o: int(o.name[len("room"):]))
-    Adjacent, = [p for p in env.predicates if p.name == "Adjacent"]
-    assert not Adjacent.holds(task.init, [rooms[8], rooms[7]])
+    state = task.init.copy()
+    robot, = state.get_objects(robot_type)
+    trash, = state.get_objects(trash_type)
+    trash_bucket, = state.get_objects(trash_bucket_type)
+
+    # Directly hold the trash, keep the robot in room 0 (bucket is in
+    # room 5), and try to throw with the correct force: nothing happens.
+    state.set(trash, "held", 1.0)
+    state.set(trash, "x", -1.0)
+    target = state.get(trash_bucket, "throw_target")
+    action_arr = np.zeros(6, dtype=np.float32)
+    action_arr[3] = target
+    next_state = env.simulate(state, Action(action_arr))
+    assert next_state.get(trash, "held") == 1.0
+    assert next_state.get(trash_bucket, "full") == 0.0
+
+
+def test_tossing_room_render():
+    """The renderer produces figures for floor/held/in-bucket item states."""
+    env = _make_env()
+    robot_type, = [t for t in env.types if t.name == "robot"]
+    trash_type, = [t for t in env.types if t.name == "trash"]
+
+    env_task = env.get_test_tasks()[0]
+    state = env_task.task.init.copy()
+    # Floor state.
+    imgs = env.render_state(state, env_task, caption="floor")
+    assert isinstance(imgs, list)
+    # Held state.
+    trash, = state.get_objects(trash_type)
+    state.set(trash, "held", 1.0)
+    state.set(trash, "x", -1.0)
+    imgs = env.render_state(state, env_task, caption="held")
+    assert isinstance(imgs, list)
+    # In-bucket state.
+    state.set(trash, "held", 0.0)
+    state.set(trash, "x", -2.0)
+    imgs = env.render_state(state, env_task, caption="in bucket")
+    assert isinstance(imgs, list)
+    plt.close("all")

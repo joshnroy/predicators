@@ -1,34 +1,36 @@
 """Tossing Room environment.
 
-A robot lives in a line of `n` rooms (room 0 to room n-1). Room 0 has a
+A robot lives in a line of `n` rooms (room 0 to room n-1), connected by
+doors that the robot passes through seamlessly via MoveRobot. Room 0 has a
 (single, for simplicity) piece of trash and a single piece of recycling.
 There is an "empty" button (which empties both buckets) and a trash bucket
 and a recycling bucket further down the line. Between room 7 and room 8
 there is a one-way ledge: the robot can go from room 7 to room 8, but not
 back, without help that this environment does not yet model.
 
-This is a simplified instantiation of the "Environment: Tossing Room" design
-doc: rather than "limitless piles" of trash/recycling, there is exactly one
-of each, mirroring how grid_row.py has exactly one light. The robot can hold
-both a piece of trash and a piece of recycling at once (no shared "hand"
-resource). A throw lands `force * tossing_room_throw_force_scale` rooms away
-from wherever the robot currently is; a throw that misses its bucket leaves
-the item in hand (rather than dropping it on the floor somewhere) so the
-sampler can recalibrate and retry, mirroring how grid_row's light level can
-be repeatedly nudged until it lands within tolerance.
+Throwing is a *within-room* action: the robot must be in the same room as
+the bucket it's aiming at, and the throw force (in [0, 1]) must match the
+bucket's within-room distance (its "throw_target" feature, randomized per
+task) to within a tolerance -- directly mirroring how grid_row's light
+level must be calibrated to its target. This is the continuous skill that
+active sampler learning practices. A throw that misses drops the item on
+the floor of the room, where the robot must pick it back up before trying
+again; a throw that hits lands the item in the bucket (making the bucket
+full), from which it cannot be retrieved.
 
 Every task also requires the robot to end up back in room 0. This is what
-makes the one-way ledge load-bearing: the recycling bucket (room 10) is only
-in throwing range from room 8+, so any task that needs recycling thrown away
-also forces a return trip back across the blocked ledge -- making every such
-task genuinely unsolvable by a baseline that can't reverse it. Tasks that
-never need to go past the ledge (throwing trash away, or pressing the
-button, both of which happen before room 7) remain solvable.
+makes the one-way ledge load-bearing: filling the recycling bucket requires
+walking all the way to its room (room 10, past the ledge), so any task that
+needs recycling thrown away also forces a return trip back across the
+blocked ledge -- making every such task genuinely unsolvable by a baseline
+that can't reverse it. Tasks that never need to go past the ledge (throwing
+trash away in room 5, or pressing the button in room 3) remain solvable.
 """
 
 from typing import Dict, List, Optional, Sequence, Set
 
 import matplotlib
+import matplotlib.pyplot as plt
 import numpy as np
 from gym.spaces import Box
 
@@ -38,9 +40,10 @@ from predicators.settings import CFG
 from predicators.structs import Action, EnvironmentTask, GroundAtom, Object, \
     Predicate, State, Type
 
-# Sentinel x-value used for an item while it is held (guaranteed to not
-# coincide with any room's x, since room x values are always >= 0.5).
+# Sentinel x-values for an item that is held or in a bucket (guaranteed to
+# not coincide with any room's x, since room x values are always >= 0.5).
 _HELD_X = -1.0
+_IN_BUCKET_X = -2.0
 
 
 class TossingRoomEnv(BaseEnv):
@@ -55,9 +58,10 @@ class TossingRoomEnv(BaseEnv):
         self._trash_type = Type("trash", ["x", "held"])
         self._recycling_type = Type("recycling", ["x", "held"])
         self._button_type = Type("button", ["x"])
-        self._trash_bucket_type = Type("trash_bucket", ["x", "full"])
+        self._trash_bucket_type = Type("trash_bucket",
+                                       ["x", "full", "throw_target"])
         self._recycling_bucket_type = Type("recycling_bucket",
-                                           ["x", "full"])
+                                           ["x", "full", "throw_target"])
 
         # Predicates
         self._RobotInRoom = Predicate("RobotInRoom",
@@ -86,16 +90,16 @@ class TossingRoomEnv(BaseEnv):
             self._HoldingRecycling_holds)
         self._TrashBucketFull = Predicate("TrashBucketFull",
                                           [self._trash_bucket_type],
-                                          self._TrashBucketFull_holds)
+                                          self._BucketFull_holds)
         self._TrashBucketEmpty = Predicate("TrashBucketEmpty",
                                            [self._trash_bucket_type],
-                                           self._TrashBucketEmpty_holds)
+                                           self._BucketEmpty_holds)
         self._RecyclingBucketFull = Predicate(
             "RecyclingBucketFull", [self._recycling_bucket_type],
-            self._RecyclingBucketFull_holds)
+            self._BucketFull_holds)
         self._RecyclingBucketEmpty = Predicate(
             "RecyclingBucketEmpty", [self._recycling_bucket_type],
-            self._RecyclingBucketEmpty_holds)
+            self._BucketEmpty_holds)
         self._Adjacent = Predicate("Adjacent",
                                    [self._room_type, self._room_type],
                                    self._Adjacent_holds)
@@ -129,38 +133,6 @@ class TossingRoomEnv(BaseEnv):
                 neighbors.discard(self._rooms[ledge - 1])
             self._room_to_next_rooms[self._rooms[i]] = neighbors
 
-        # Precompute, per bucket, the set of rooms from which some force in
-        # [0, 1] can actually reach that bucket (see module docstring: the
-        # throw range is deliberately short). This is exposed as a static
-        # predicate (NearTrashBucket / NearRecyclingBucket) so that the
-        # planner can prune out-of-range throws symbolically, rather than
-        # discovering infeasibility only via exhausted sampling retries.
-        scale = CFG.tossing_room_throw_force_scale
-        self._near_trash_bucket_rooms = self._compute_near_bucket_rooms(
-            CFG.tossing_room_trash_bucket_room, scale)
-        self._near_recycling_bucket_rooms = self._compute_near_bucket_rooms(
-            CFG.tossing_room_recycling_bucket_room, scale)
-
-        self._NearTrashBucket = Predicate("NearTrashBucket",
-                                          [self._room_type],
-                                          self._NearTrashBucket_holds)
-        self._NearRecyclingBucket = Predicate(
-            "NearRecyclingBucket", [self._room_type],
-            self._NearRecyclingBucket_holds)
-
-    def _compute_near_bucket_rooms(self, bucket_room_idx: int,
-                                   scale: float) -> Set[Object]:
-        near_rooms = set()
-        for i, room in enumerate(self._rooms):
-            # A force f in [0, 1] reaches room i + round(f * scale). This
-            # room is "near" the bucket iff some such f rounds to
-            # bucket_room_idx, i.e. [i, i + scale] overlaps
-            # (bucket_room_idx - 0.5, bucket_room_idx + 0.5).
-            if i <= bucket_room_idx + 0.5 and i + scale >= \
-                    bucket_room_idx - 0.5:
-                near_rooms.add(room)
-        return near_rooms
-
     @classmethod
     def get_name(cls) -> str:
         return "tossing_room"
@@ -173,14 +145,14 @@ class TossingRoomEnv(BaseEnv):
             self._RecyclingBucketInRoom, self._HoldingTrash,
             self._HoldingRecycling, self._TrashBucketFull,
             self._TrashBucketEmpty, self._RecyclingBucketFull,
-            self._RecyclingBucketEmpty, self._Adjacent,
-            self._NearTrashBucket, self._NearRecyclingBucket
+            self._RecyclingBucketEmpty, self._Adjacent
         }
 
     @property
     def goal_predicates(self) -> Set[Predicate]:
         return {
-            self._TrashInRoom, self._RecyclingInRoom, self._TrashBucketEmpty,
+            self._RobotInRoom, self._TrashBucketFull,
+            self._RecyclingBucketFull, self._TrashBucketEmpty,
             self._RecyclingBucketEmpty
         }
 
@@ -206,9 +178,9 @@ class TossingRoomEnv(BaseEnv):
 
         robot_x = state.get(self._robot, "x")
         num_rooms = len(self._rooms)
-        current_room_idx = int(round(robot_x - 0.5))
+        tol = CFG.tossing_room_throw_tolerance
 
-        # Pick up trash.
+        # Pick up trash (must be on the floor of the robot's room).
         if d_pickup_trash != 0.0:
             if state.get(self._trash, "held") == 0.0 and abs(
                     state.get(self._trash, "x") - robot_x) < 1e-3:
@@ -222,31 +194,36 @@ class TossingRoomEnv(BaseEnv):
                 next_state.set(self._recycling, "held", 1.0)
                 next_state.set(self._recycling, "x", _HELD_X)
 
-        # Throw trash. A miss leaves the item in hand so the agent can
-        # recalibrate and retry, rather than having to re-fetch a dropped
-        # item; only a throw that actually reaches the bucket releases it.
+        # Throw trash. Within-room only: the robot must be in the same room
+        # as the trash bucket. The force must match the bucket's
+        # within-room distance ("throw_target") to within tolerance. A hit
+        # lands the trash in the bucket (unretrievable, bucket becomes
+        # full); a miss drops the trash on the floor of the room, where it
+        # can be picked back up.
         if throw_trash_force != 0.0 and state.get(self._trash,
                                                    "held") == 1.0:
-            target_idx = int(
-                round(current_room_idx +
-                     throw_trash_force * CFG.tossing_room_throw_force_scale))
-            target_idx = int(np.clip(target_idx, 0, num_rooms - 1))
-            if target_idx == CFG.tossing_room_trash_bucket_room:
+            bucket_x = state.get(self._trash_bucket, "x")
+            if abs(bucket_x - robot_x) < 1e-3:
                 next_state.set(self._trash, "held", 0.0)
-                next_state.set(self._trash, "x", target_idx + 0.5)
-                next_state.set(self._trash_bucket, "full", 1.0)
+                target = state.get(self._trash_bucket, "throw_target")
+                if abs(throw_trash_force - target) < tol:
+                    next_state.set(self._trash, "x", _IN_BUCKET_X)
+                    next_state.set(self._trash_bucket, "full", 1.0)
+                else:
+                    next_state.set(self._trash, "x", robot_x)
 
-        # Throw recycling. Same miss behavior as trash.
+        # Throw recycling. Same within-room semantics as trash.
         if throw_recycling_force != 0.0 and state.get(self._recycling,
                                                        "held") == 1.0:
-            target_idx = int(
-                round(current_room_idx + throw_recycling_force *
-                     CFG.tossing_room_throw_force_scale))
-            target_idx = int(np.clip(target_idx, 0, num_rooms - 1))
-            if target_idx == CFG.tossing_room_recycling_bucket_room:
+            bucket_x = state.get(self._recycling_bucket, "x")
+            if abs(bucket_x - robot_x) < 1e-3:
                 next_state.set(self._recycling, "held", 0.0)
-                next_state.set(self._recycling, "x", target_idx + 0.5)
-                next_state.set(self._recycling_bucket, "full", 1.0)
+                target = state.get(self._recycling_bucket, "throw_target")
+                if abs(throw_recycling_force - target) < tol:
+                    next_state.set(self._recycling, "x", _IN_BUCKET_X)
+                    next_state.set(self._recycling_bucket, "full", 1.0)
+                else:
+                    next_state.set(self._recycling, "x", robot_x)
 
         # Press the empty button (empties both buckets at once).
         if d_press != 0.0 and abs(
@@ -271,7 +248,6 @@ class TossingRoomEnv(BaseEnv):
 
     def _get_tasks(self, num: int,
                    rng: np.random.Generator) -> List[EnvironmentTask]:
-        del rng  # no within-template variation yet, so nothing to randomize
         tasks: List[EnvironmentTask] = []
         while len(tasks) < num:
             # Cycle deterministically through one of each task type, rather
@@ -296,29 +272,32 @@ class TossingRoomEnv(BaseEnv):
                 self._button: {
                     "x": CFG.tossing_room_button_room + 0.5
                 },
+                # The within-room throw distances are the only per-task
+                # continuous variation; this is what the samplers must
+                # learn to calibrate to. Kept away from 0 so that a force
+                # of exactly 0 (the "no throw" sentinel) is never correct.
                 self._trash_bucket: {
                     "x": CFG.tossing_room_trash_bucket_room + 0.5,
-                    "full": trash_bucket_full
+                    "full": trash_bucket_full,
+                    "throw_target": rng.uniform(0.2, 0.9),
                 },
                 self._recycling_bucket: {
                     "x": CFG.tossing_room_recycling_bucket_room + 0.5,
-                    "full": recycling_bucket_full
+                    "full": recycling_bucket_full,
+                    "throw_target": rng.uniform(0.2, 0.9),
                 },
             }
             for i, room in enumerate(self._rooms):
                 state_dict[room] = {"x": i + 0.5}
             state = utils.create_state_from_dict(state_dict)
 
-            trash_bucket_room = self._rooms[CFG.tossing_room_trash_bucket_room]
-            recycling_bucket_room = self._rooms[
-                CFG.tossing_room_recycling_bucket_room]
             if task_type == "throw_trash":
-                goal = {GroundAtom(self._TrashInRoom,
-                                   [self._trash, trash_bucket_room])}
+                goal = {GroundAtom(self._TrashBucketFull,
+                                   [self._trash_bucket])}
             elif task_type == "throw_recycling":
                 goal = {
-                    GroundAtom(self._RecyclingInRoom,
-                              [self._recycling, recycling_bucket_room])
+                    GroundAtom(self._RecyclingBucketFull,
+                              [self._recycling_bucket])
                 }
             elif task_type == "empty_trash":
                 goal = {GroundAtom(self._TrashBucketEmpty,
@@ -329,20 +308,26 @@ class TossingRoomEnv(BaseEnv):
                     GroundAtom(self._RecyclingBucketEmpty,
                               [self._recycling_bucket])
                 }
-            # Every task also requires returning the robot to room 0
-            # (its starting room) at the end. This is what makes the
-            # one-way ledge actually load-bearing: any task whose goal
-            # requires going to room 8+ (i.e. throw_recycling here, since
-            # the recycling bucket at room 10 is only reachable by
-            # throwing from room 8+) now also requires crossing back over
-            # the ledge afterward, which is blocked. Tasks that never need
-            # to go past the ledge (throw_trash, empty_trash,
-            # empty_recycling -- the button and trash bucket are both
-            # before the ledge) remain solvable.
+            # Every task also requires returning the robot to room 0 (its
+            # starting room). This makes the one-way ledge load-bearing:
+            # filling the recycling bucket requires walking to room 10
+            # (past the ledge), so throw_recycling also requires crossing
+            # back over the blocked ledge afterward and is unsolvable.
+            # Tasks that stay before the ledge (throw_trash at room 5,
+            # button presses at room 3) remain solvable.
             goal = goal | {GroundAtom(self._RobotInRoom,
                                       [self._robot, self._rooms[0]])}
             tasks.append(EnvironmentTask(state, goal))
         return tasks
+
+    # Properties for rendering.
+    room_height = 1.0
+    robot_width = 0.4
+    robot_height = 0.5
+    item_size = 0.12
+    bucket_width = 0.3
+    bucket_height = 0.35
+    button_size = 0.15
 
     def render_state_plt(
             self,
@@ -350,7 +335,95 @@ class TossingRoomEnv(BaseEnv):
             task: EnvironmentTask,
             action: Optional[Action] = None,
             caption: Optional[str] = None) -> matplotlib.figure.Figure:
-        raise NotImplementedError
+        num_rooms = len(self._rooms)
+        fig, ax = plt.subplots(1, 1, figsize=(max(8, num_rooms), 2.5))
+        ax.set_xlim(0, num_rooms)
+        ax.set_ylim(0, self.room_height)
+        ax.set_xticks(range(num_rooms + 1))
+        ax.set_yticks([])
+
+        # Draw the rooms with door gaps between them.
+        for i in range(num_rooms):
+            rect = plt.Rectangle((i, 0),
+                                 1.0,
+                                 self.room_height,
+                                 edgecolor="black",
+                                 facecolor="lightgray")
+            ax.add_patch(rect)
+
+        # Draw the one-way ledge on the boundary between ledge_room-1 and
+        # ledge_room.
+        ledge_x = CFG.tossing_room_ledge_room
+        ax.plot([ledge_x, ledge_x], [0, self.room_height],
+                color="red",
+                linewidth=4)
+        ax.annotate("one-way",
+                    xy=(ledge_x, self.room_height * 0.9),
+                    ha="center",
+                    fontsize=8,
+                    color="red")
+
+        # Draw the button.
+        button_x = state.get(self._button, "x")
+        button = plt.Rectangle(
+            (button_x - self.button_size / 2,
+             self.room_height - 2 * self.button_size),
+            self.button_size,
+            self.button_size,
+            edgecolor="black",
+            facecolor="gold")
+        ax.add_patch(button)
+
+        # Draw the buckets: filled color when full, white when empty.
+        for bucket, empty_color, full_color in (
+                (self._trash_bucket, "white", "saddlebrown"),
+                (self._recycling_bucket, "white", "royalblue")):
+            bucket_x = state.get(bucket, "x")
+            is_full = state.get(bucket, "full") == 1.0
+            patch = plt.Rectangle(
+                (bucket_x - self.bucket_width / 2, 0),
+                self.bucket_width,
+                self.bucket_height,
+                edgecolor="black",
+                facecolor=full_color if is_full else empty_color,
+                linewidth=2)
+            ax.add_patch(patch)
+
+        # Draw the robot.
+        robot_x = state.get(self._robot, "x")
+        robot = plt.Rectangle(
+            (robot_x - self.robot_width / 2, 0),
+            self.robot_width,
+            self.robot_height,
+            edgecolor="black",
+            facecolor="red")
+        ax.add_patch(robot)
+
+        # Draw the items. On the floor: at their x. Held: above the robot.
+        # In a bucket: not drawn (the bucket's fill color shows it).
+        held_offset = 0.0
+        for item, color in ((self._trash, "saddlebrown"),
+                            (self._recycling, "royalblue")):
+            if state.get(item, "held") == 1.0:
+                item_x = robot_x - self.item_size / 2
+                item_y = self.robot_height + 0.05 + held_offset
+                held_offset += self.item_size + 0.03
+            elif state.get(item, "x") >= 0:
+                item_x = state.get(item, "x") - self.item_size / 2
+                item_y = 0.0
+            else:
+                continue  # in a bucket
+            patch = plt.Rectangle((item_x, item_y),
+                                  self.item_size,
+                                  self.item_size,
+                                  edgecolor="black",
+                                  facecolor=color)
+            ax.add_patch(patch)
+
+        if caption is not None:
+            ax.set_title(caption, fontsize=9)
+        plt.tight_layout()
+        return fig
 
     def _In_holds(self, state: State, objects: Sequence[Object]) -> bool:
         obj1, obj2 = objects
@@ -368,38 +441,17 @@ class TossingRoomEnv(BaseEnv):
         _, recycling = objects
         return state.get(recycling, "held") == 1.0
 
-    def _TrashBucketFull_holds(self, state: State,
-                               objects: Sequence[Object]) -> bool:
+    def _BucketFull_holds(self, state: State,
+                          objects: Sequence[Object]) -> bool:
         bucket, = objects
         return state.get(bucket, "full") == 1.0
 
-    def _TrashBucketEmpty_holds(self, state: State,
-                                objects: Sequence[Object]) -> bool:
-        return not self._TrashBucketFull_holds(state, objects)
-
-    def _RecyclingBucketFull_holds(self, state: State,
-                                   objects: Sequence[Object]) -> bool:
-        bucket, = objects
-        return state.get(bucket, "full") == 1.0
-
-    def _RecyclingBucketEmpty_holds(self, state: State,
-                                    objects: Sequence[Object]) -> bool:
-        return not self._RecyclingBucketFull_holds(state, objects)
+    def _BucketEmpty_holds(self, state: State,
+                           objects: Sequence[Object]) -> bool:
+        return not self._BucketFull_holds(state, objects)
 
     def _Adjacent_holds(self, state: State,
                         objects: Sequence[Object]) -> bool:
         del state  # not used
         obj1, obj2 = objects
         return obj2 in self._room_to_next_rooms[obj1]
-
-    def _NearTrashBucket_holds(self, state: State,
-                               objects: Sequence[Object]) -> bool:
-        del state  # not used
-        room, = objects
-        return room in self._near_trash_bucket_rooms
-
-    def _NearRecyclingBucket_holds(self, state: State,
-                                   objects: Sequence[Object]) -> bool:
-        del state  # not used
-        room, = objects
-        return room in self._near_recycling_bucket_rooms

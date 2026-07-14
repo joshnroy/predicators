@@ -52,8 +52,6 @@ class TossingRoomGroundTruthNSRTFactory(GroundTruthNSRTFactory):
         RecyclingBucketFull = predicates["RecyclingBucketFull"]
         RecyclingBucketEmpty = predicates["RecyclingBucketEmpty"]
         Adjacent = predicates["Adjacent"]
-        NearTrashBucket = predicates["NearTrashBucket"]
-        NearRecyclingBucket = predicates["NearRecyclingBucket"]
 
         # Options
         MoveRobot = options["MoveRobot"]
@@ -122,43 +120,46 @@ class TossingRoomGroundTruthNSRTFactory(GroundTruthNSRTFactory):
                 delete_effects, set(), PickupRecycling, parameters,
                 null_sampler))
 
-        # ThrowTrash
+        # ThrowTrash. Within-room: the robot must be in the same room as
+        # the bucket. Success fills the bucket; the trash disappears into
+        # it (so no TrashInRoom add effect).
         robot = Variable("?robot", robot_type)
         room = Variable("?room", room_type)
         trash = Variable("?trash", trash_type)
         trash_bucket = Variable("?trash_bucket", trash_bucket_type)
-        bucket_room = Variable("?bucket_room", room_type)
-        parameters = [robot, room, trash, trash_bucket, bucket_room]
+        parameters = [robot, room, trash, trash_bucket]
         preconditions = {
             LiftedAtom(RobotInRoom, [robot, room]),
             LiftedAtom(HoldingTrash, [robot, trash]),
-            LiftedAtom(TrashBucketInRoom, [trash_bucket, bucket_room]),
-            LiftedAtom(NearTrashBucket, [room]),
+            LiftedAtom(TrashBucketInRoom, [trash_bucket, room]),
         }
-        add_effects = {LiftedAtom(TrashInRoom, [trash, bucket_room])}
-        delete_effects = {LiftedAtom(HoldingTrash, [robot, trash])}
+        add_effects = {LiftedAtom(TrashBucketFull, [trash_bucket])}
+        delete_effects = {
+            LiftedAtom(HoldingTrash, [robot, trash]),
+            LiftedAtom(TrashBucketEmpty, [trash_bucket]),
+        }
         nsrts.add(
             NSRT("ThrowTrash", parameters, preconditions, add_effects,
                 delete_effects, set(), ThrowTrash, parameters,
                 throw_force_sampler))
 
-        # ThrowRecycling
+        # ThrowRecycling. Same within-room semantics as ThrowTrash.
         robot = Variable("?robot", robot_type)
         room = Variable("?room", room_type)
         recycling = Variable("?recycling", recycling_type)
         recycling_bucket = Variable("?recycling_bucket",
                                     recycling_bucket_type)
-        bucket_room = Variable("?bucket_room", room_type)
-        parameters = [robot, room, recycling, recycling_bucket, bucket_room]
+        parameters = [robot, room, recycling, recycling_bucket]
         preconditions = {
             LiftedAtom(RobotInRoom, [robot, room]),
             LiftedAtom(HoldingRecycling, [robot, recycling]),
-            LiftedAtom(RecyclingBucketInRoom,
-                      [recycling_bucket, bucket_room]),
-            LiftedAtom(NearRecyclingBucket, [room]),
+            LiftedAtom(RecyclingBucketInRoom, [recycling_bucket, room]),
         }
-        add_effects = {LiftedAtom(RecyclingInRoom, [recycling, bucket_room])}
-        delete_effects = {LiftedAtom(HoldingRecycling, [robot, recycling])}
+        add_effects = {LiftedAtom(RecyclingBucketFull, [recycling_bucket])}
+        delete_effects = {
+            LiftedAtom(HoldingRecycling, [robot, recycling]),
+            LiftedAtom(RecyclingBucketEmpty, [recycling_bucket]),
+        }
         nsrts.add(
             NSRT("ThrowRecycling", parameters, preconditions, add_effects,
                 delete_effects, set(), ThrowRecycling, parameters,

@@ -372,15 +372,11 @@ class GlobalSettings:
     tossing_room_trash_bucket_room = 5
     tossing_room_recycling_bucket_room = 10
     tossing_room_ledge_room = 8  # one-way: ledge_room-1 -> ledge_room only
-    # Max rooms traveled per unit force (force in [0, 1]). Deliberately short
-    # range: the robot must physically approach a bucket before it can
-    # reach it by throwing, rather than being able to lob an item the full
-    # length of the map from room 0. With the default room layout, this
-    # means the trash bucket (room 5) is reachable once the robot has
-    # walked to room 3+, and the recycling bucket (room 10) is reachable
-    # only once the robot has walked to room 8+ -- i.e. only after crossing
-    # the one-way ledge forward.
-    tossing_room_throw_force_scale = 2.0
+    # Throwing is a within-room action: the robot must be in the same room
+    # as the bucket, and the throw force (in [0, 1]) must match the bucket's
+    # within-room distance (its "throw_target" feature) to within this
+    # tolerance, mirroring how grid_row's light level must match its target.
+    tossing_room_throw_tolerance = 0.1
 
     # burger env parameters
     burger_render_set_of_marks = True

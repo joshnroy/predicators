@@ -89,10 +89,7 @@ class TossingRoomGroundTruthOptionFactory(GroundTruthOptionFactory):
 
         ThrowTrash = utils.SingletonParameterizedOption(
             "ThrowTrash",
-            types=[
-                robot_type, room_type, trash_type, trash_bucket_type,
-                room_type
-            ],
+            types=[robot_type, room_type, trash_type, trash_bucket_type],
             policy=_throw_trash_policy,
             params_space=Box(0.0, 1.0, (1, )),
         )
@@ -109,8 +106,7 @@ class TossingRoomGroundTruthOptionFactory(GroundTruthOptionFactory):
         ThrowRecycling = utils.SingletonParameterizedOption(
             "ThrowRecycling",
             types=[
-                robot_type, room_type, recycling_type,
-                recycling_bucket_type, room_type
+                robot_type, room_type, recycling_type, recycling_bucket_type
             ],
             policy=_throw_recycling_policy,
             params_space=Box(0.0, 1.0, (1, )),
