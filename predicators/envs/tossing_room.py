@@ -481,10 +481,14 @@ class TossingRoomEnv(BaseEnv):
                 fontweight="bold",
                 zorder=7)
 
-        # Items. On the floor: at their x, at the bottom of the room. Held:
-        # stacked above the robot with a label. In a bucket: not drawn
-        # separately (the bucket's fill color/status text shows it).
+        # Items. On the floor: at their x, at the bottom of the room, offset
+        # left/right per item so trash and recycling don't render on top of
+        # each other when they're in the same room (e.g. both starting in
+        # room 0). Held: stacked above the robot with a label. In a bucket:
+        # not drawn separately (the bucket's fill color/status text shows
+        # it).
         held_offset = 0.0
+        floor_x_offsets = {self._trash: -0.24, self._recycling: 0.24}
         for item, label, color in ((self._trash, "Trash", "dimgray"),
                                    (self._recycling, "Recycling",
                                     "seagreen")):
@@ -494,7 +498,7 @@ class TossingRoomEnv(BaseEnv):
                 held_offset += self.item_size + 0.28
                 label = f"holding {label.lower()}"
             elif state.get(item, "x") >= 0:
-                item_x = state.get(item, "x")
+                item_x = state.get(item, "x") + floor_x_offsets[item]
                 item_y = self.item_size / 2 + 0.02
             else:
                 continue  # in a bucket
