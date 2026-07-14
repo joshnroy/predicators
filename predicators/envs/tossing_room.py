@@ -321,13 +321,12 @@ class TossingRoomEnv(BaseEnv):
         return tasks
 
     # Properties for rendering.
-    room_height = 1.0
-    robot_width = 0.4
-    robot_height = 0.5
-    item_size = 0.12
-    bucket_width = 0.3
-    bucket_height = 0.35
-    button_size = 0.15
+    room_height = 1.6
+    robot_radius = 0.16
+    item_size = 0.14
+    bucket_width = 0.32
+    bucket_height = 0.4
+    button_radius = 0.11
 
     def render_state_plt(
             self,
@@ -336,48 +335,115 @@ class TossingRoomEnv(BaseEnv):
             action: Optional[Action] = None,
             caption: Optional[str] = None) -> matplotlib.figure.Figure:
         num_rooms = len(self._rooms)
-        fig, ax = plt.subplots(1, 1, figsize=(max(8, num_rooms), 2.5))
-        ax.set_xlim(0, num_rooms)
-        ax.set_ylim(0, self.room_height)
-        ax.set_xticks(range(num_rooms + 1))
+        fig, ax = plt.subplots(1, 1, figsize=(max(10, num_rooms * 1.1), 3.2))
+        ax.set_xlim(-0.2, num_rooms + 0.2)
+        ax.set_ylim(-0.55, self.room_height + 0.5)
+        ax.set_xticks([])
         ax.set_yticks([])
+        for spine in ax.spines.values():
+            spine.set_visible(False)
 
-        # Draw the rooms with door gaps between them.
+        trash_bucket_room = CFG.tossing_room_trash_bucket_room
+        recycling_bucket_room = CFG.tossing_room_recycling_bucket_room
+        button_room = CFG.tossing_room_button_room
+        ledge_x = CFG.tossing_room_ledge_room
+
+        # Rooms, each with its own number label. Room 0 ("Start"), the
+        # button's room, and the ledge's rooms get a light highlight so
+        # they're identifiable at a glance, matching the buckets they
+        # contain.
         for i in range(num_rooms):
+            facecolor = "white"
+            if i == 0:
+                facecolor = "#dceaf7"
+            elif i == button_room:
+                facecolor = "#fde3d0"
+            elif i == trash_bucket_room:
+                facecolor = "#f3e6da"
+            elif i == recycling_bucket_room:
+                facecolor = "#e1f0e6"
             rect = plt.Rectangle((i, 0),
                                  1.0,
                                  self.room_height,
                                  edgecolor="black",
-                                 facecolor="lightgray")
+                                 facecolor=facecolor,
+                                 zorder=1)
             ax.add_patch(rect)
-
-        # Draw the one-way ledge on the boundary between ledge_room-1 and
-        # ledge_room.
-        ledge_x = CFG.tossing_room_ledge_room
-        ax.plot([ledge_x, ledge_x], [0, self.room_height],
-                color="red",
-                linewidth=4)
-        ax.annotate("one-way",
-                    xy=(ledge_x, self.room_height * 0.9),
+            ax.text(i + 0.5,
+                    self.room_height - 0.18,
+                    f"Room {i}",
                     ha="center",
-                    fontsize=8,
-                    color="red")
+                    va="center",
+                    fontsize=9,
+                    fontweight="bold")
+            # Doors between adjacent rooms (thin bracket marks), except
+            # right at the one-way ledge, which gets its own marker below.
+            if 0 < i < num_rooms and i != ledge_x:
+                ax.plot([i, i], [0.1, self.room_height - 0.4],
+                        color="dimgray",
+                        linewidth=1.5,
+                        zorder=2)
+        ax.text(0.5,
+                self.room_height + 0.22,
+                "Start",
+                ha="center",
+                va="center",
+                fontsize=9,
+                color="#1f6fb2",
+                fontweight="bold")
 
-        # Draw the button.
+        # One-way ledge: a red bar plus an arrow showing the only allowed
+        # direction of travel and an X marking the blocked direction.
+        ax.plot([ledge_x, ledge_x], [0.1, self.room_height - 0.4],
+                color="firebrick",
+                linewidth=4,
+                zorder=3)
+        ax.annotate("",
+                    xy=(ledge_x + 0.35, self.room_height * 0.55),
+                    xytext=(ledge_x - 0.35, self.room_height * 0.55),
+                    arrowprops=dict(arrowstyle="-|>",
+                                    color="firebrick",
+                                    linewidth=3),
+                    zorder=4)
+        ax.text(ledge_x,
+                self.room_height * 0.25,
+                "X",
+                ha="center",
+                va="center",
+                fontsize=13,
+                color="firebrick",
+                fontweight="bold",
+                zorder=4)
+        ax.text(ledge_x,
+                self.room_height + 0.22,
+                "One-way\nLedge/Barrier",
+                ha="center",
+                va="center",
+                fontsize=8.5,
+                color="firebrick",
+                fontweight="bold")
+
+        # Button ("Empty/Incinerate"): an orange circle in its room.
         button_x = state.get(self._button, "x")
-        button = plt.Rectangle(
-            (button_x - self.button_size / 2,
-             self.room_height - 2 * self.button_size),
-            self.button_size,
-            self.button_size,
-            edgecolor="black",
-            facecolor="gold")
+        button = plt.Circle((button_x, 0.42),
+                            self.button_radius,
+                            edgecolor="black",
+                            facecolor="orange",
+                            zorder=5)
         ax.add_patch(button)
+        ax.text(button_x,
+                0.08,
+                "Empty/\nIncinerate",
+                ha="center",
+                va="center",
+                fontsize=7.5)
 
-        # Draw the buckets: filled color when full, white when empty.
-        for bucket, empty_color, full_color in (
-                (self._trash_bucket, "white", "saddlebrown"),
-                (self._recycling_bucket, "white", "royalblue")):
+        # Buckets: labeled, with fill color/text showing full vs. empty.
+        for bucket, label, empty_color, full_color in (
+                (self._trash_bucket, "Trash\nBucket", "white",
+                 "saddlebrown"),
+                (self._recycling_bucket, "Recycling\nBucket", "white",
+                 "seagreen")):
             bucket_x = state.get(bucket, "x")
             is_full = state.get(bucket, "full") == 1.0
             patch = plt.Rectangle(
@@ -386,42 +452,70 @@ class TossingRoomEnv(BaseEnv):
                 self.bucket_height,
                 edgecolor="black",
                 facecolor=full_color if is_full else empty_color,
-                linewidth=2)
+                linewidth=2,
+                zorder=5)
             ax.add_patch(patch)
+            status = "FULL" if is_full else "empty"
+            ax.text(bucket_x,
+                    -0.32,
+                    f"{label} ({status})",
+                    ha="center",
+                    va="center",
+                    fontsize=7.5)
 
-        # Draw the robot.
+        # Robot: a labeled blue circle.
         robot_x = state.get(self._robot, "x")
-        robot = plt.Rectangle(
-            (robot_x - self.robot_width / 2, 0),
-            self.robot_width,
-            self.robot_height,
-            edgecolor="black",
-            facecolor="red")
+        robot = plt.Circle((robot_x, 0.5),
+                           self.robot_radius,
+                           edgecolor="black",
+                           facecolor="#3a7bd5",
+                           zorder=6)
         ax.add_patch(robot)
+        ax.text(robot_x,
+                0.5,
+                "R",
+                ha="center",
+                va="center",
+                fontsize=9,
+                color="white",
+                fontweight="bold",
+                zorder=7)
 
-        # Draw the items. On the floor: at their x. Held: above the robot.
-        # In a bucket: not drawn (the bucket's fill color shows it).
+        # Items. On the floor: at their x, at the bottom of the room. Held:
+        # stacked above the robot with a label. In a bucket: not drawn
+        # separately (the bucket's fill color/status text shows it).
         held_offset = 0.0
-        for item, color in ((self._trash, "saddlebrown"),
-                            (self._recycling, "royalblue")):
+        for item, label, color in ((self._trash, "Trash", "dimgray"),
+                                   (self._recycling, "Recycling",
+                                    "seagreen")):
             if state.get(item, "held") == 1.0:
-                item_x = robot_x - self.item_size / 2
-                item_y = self.robot_height + 0.05 + held_offset
-                held_offset += self.item_size + 0.03
+                item_x = robot_x
+                item_y = 0.5 + self.robot_radius + 0.22 + held_offset
+                held_offset += self.item_size + 0.28
+                label = f"holding {label.lower()}"
             elif state.get(item, "x") >= 0:
-                item_x = state.get(item, "x") - self.item_size / 2
-                item_y = 0.0
+                item_x = state.get(item, "x")
+                item_y = self.item_size / 2 + 0.02
             else:
                 continue  # in a bucket
-            patch = plt.Rectangle((item_x, item_y),
-                                  self.item_size,
-                                  self.item_size,
-                                  edgecolor="black",
-                                  facecolor=color)
+            patch = plt.Rectangle(
+                (item_x - self.item_size / 2, item_y - self.item_size / 2),
+                self.item_size,
+                self.item_size,
+                edgecolor="black",
+                facecolor=color,
+                zorder=6)
             ax.add_patch(patch)
+            ax.text(item_x,
+                    item_y + self.item_size / 2 + 0.1,
+                    label,
+                    ha="center",
+                    va="center",
+                    fontsize=7,
+                    zorder=7)
 
         if caption is not None:
-            ax.set_title(caption, fontsize=9)
+            ax.set_title(caption, fontsize=10, wrap=True)
         plt.tight_layout()
         return fig
 
