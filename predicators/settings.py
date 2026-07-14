@@ -366,6 +366,22 @@ class GlobalSettings:
     # grid row env parameters
     grid_row_num_cells = 100
 
+    # tossing room env parameters
+    tossing_room_num_rooms = 11  # must be > 10 so the recycling bucket fits
+    tossing_room_button_room = 3
+    tossing_room_trash_bucket_room = 5
+    tossing_room_recycling_bucket_room = 10
+    tossing_room_ledge_room = 8  # one-way: ledge_room-1 -> ledge_room only
+    # Max rooms traveled per unit force (force in [0, 1]). Deliberately short
+    # range: the robot must physically approach a bucket before it can
+    # reach it by throwing, rather than being able to lob an item the full
+    # length of the map from room 0. With the default room layout, this
+    # means the trash bucket (room 5) is reachable once the robot has
+    # walked to room 3+, and the recycling bucket (room 10) is reachable
+    # only once the robot has walked to room 8+ -- i.e. only after crossing
+    # the one-way ledge forward.
+    tossing_room_throw_force_scale = 2.0
+
     # burger env parameters
     burger_render_set_of_marks = True
     # Which type of train/test tasks to generate. Options are "more_stacks",
