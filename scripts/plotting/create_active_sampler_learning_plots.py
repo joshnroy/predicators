@@ -135,6 +135,14 @@ PLOT_GROUPS = {
         ("MAPLE-Q", "silver", lambda df: df["EXPERIMENT_ID"].apply(
             lambda v: "spot_sweeping_sim-maple_q" in v)),
     ],
+    "Tossing Room": [
+        ("Planning Progress", "green", lambda df: df["EXPERIMENT_ID"].apply(
+            lambda v: "tossing_room-planning_progress_explore" in v)),
+        ("Competence Gradient", "yellow", lambda df: df["EXPERIMENT_ID"].apply(
+            lambda v: "tossing_room-competence_gradient" in v)),
+        ("MAPLE-Q", "silver", lambda df: df["EXPERIMENT_ID"].apply(
+            lambda v: "tossing_room-maple_q" in v)),
+    ],
 }
 
 # If True, add (0, 0) to every plot.

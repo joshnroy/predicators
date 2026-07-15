@@ -366,6 +366,18 @@ class GlobalSettings:
     # grid row env parameters
     grid_row_num_cells = 100
 
+    # tossing room env parameters
+    tossing_room_num_rooms = 11  # must be > 10 so the recycling bucket fits
+    tossing_room_button_room = 3
+    tossing_room_trash_bucket_room = 5
+    tossing_room_recycling_bucket_room = 10
+    tossing_room_ledge_room = 8  # one-way: ledge_room-1 -> ledge_room only
+    # Throwing is a within-room action: the robot must be in the same room
+    # as the bucket, and the throw force (in [0, 1]) must match the bucket's
+    # within-room distance (its "throw_target" feature) to within this
+    # tolerance, mirroring how grid_row's light level must match its target.
+    tossing_room_throw_tolerance = 0.1
+
     # burger env parameters
     burger_render_set_of_marks = True
     # Which type of train/test tasks to generate. Options are "more_stacks",
